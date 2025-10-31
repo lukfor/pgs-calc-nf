@@ -1,78 +1,56 @@
-
-if (params.genotypes_imputed_have_index) {
-  Channel.fromFilePairs(params.genotypes_imputed, checkIfExists:true).map{it[1][0]}.set{vcf_files}
-  Channel.fromFilePairs(params.genotypes_imputed, checkIfExists:true).map{it[1][0]}.set{vcf_files2}
-} else {
-  Channel.fromPath(params.genotypes_imputed, checkIfExists:true).set{vcf_files}
-  Channel.fromPath(params.genotypes_imputed, checkIfExists:true).set{vcf_files2}
-}
-
-Channel.fromPath(params.scores, checkIfExists:true).set{prepared_scores_ch}
-
-scores_meta_file = file(params.scores_meta)
-
-
-if (params.chunk_size != 0) {
-
-  process CREATE_CHUNKS {
-
-    input:
-      file vcfs from vcf_files.collect()
-
-    output:
-      file "chunks.txt" into chunks_file
-
-    """
-    pgs-calc create-chunks ${vcfs} \
-      --size ${params.chunk_size} \
-      --out chunks.txt
-    """
-
-  }
-
-  vcf_files2.map{tuple(it.name, it)}.set{vcf_files_index}
-
-  chunks_file
-    .splitCsv(header: true, sep: ',', quote:'"')
-    .map(row -> tuple(row['FILENAME'], row['START'], row['END']))
-    .combine(vcf_files_index, by: 0).set{chunks_ch}
-
-} else {
-  vcf_files.map{tuple(it.name, 1, 250000000, it)}.set{chunks_ch}
-}
-
-
-process CALCULATE_CHUNKS {
+process CREATE_CHUNKS {
 
   input:
-    tuple val(name), val(start), val(end), file(vcf_file) from chunks_ch
-    file scores from prepared_scores_ch.collect()
+    path chrom_sizes
+    path score_file
 
   output:
-    file "*.txt" optional true into score_chunks_ch
-    file "*.info" optional true into report_chunks_ch
-    file "*.variants" optional true into variants_chunks_ch
-    file "*.log"
+    path "chunks_filtered.bed"
 
-  script:
-    name = "${vcf_file.baseName}_${start}_${end}"
+  """
+  make-chunks-bed.py \
+    --input ${chrom_sizes} \
+    --kb ${params.chunk_size} \
+    --keep-remainder \
+    --output chunks.bed
+
+  filter_intervals_by_pgs.py \
+    ${score_file} \
+    chunks.bed \
+    chunks_filtered.bed
 
   """
 
-  pgs-calc apply ${vcf_file} \
-    --ref ${scores.join(',')} \
-    --genotypes ${params.genotypes_imputed_dosages} \
-    --out ${name}.scores.txt \
-    --info ${name}.scores.info \
-    --start ${start} \
-    --end ${end} \
-    ${params.write_variants ? "--write-variants ${name}.variants " : ""} \
-    ${params.fix_strand_flips ? "--fix-strand-flips" : ""} \
-    --min-r2 ${params.min_r2} \
-    --no-ansi > ${name}.scores.log
+}
 
-  """
 
+process CALC_SCORES {
+    tag "${chrom}_${start}_${end}"
+
+    input:
+    tuple val(chrom), val(start), val(end),
+          path(vcf_file),
+          path(vcf_file_tbi)         
+    path(score_files)
+
+    output:
+    path "*.txt", optional: true, emit: scores
+    path "*.info", optional: true, emit: infos
+
+    """
+    pgs-calc apply \
+        --ref ${score_files.join(",")} \
+        --out ${chrom}_${start}_${end}.scores.txt \
+        --info ${chrom}_${start}_${end}.info \
+        --genotypes ${params.genotypes_format} \
+        --start ${start} --end ${end} \
+        ${params.fix_strand_flips ? "--fix-strand-flips" : ""} \
+        ${params.impute_missing ? "--impute-missing" : ""} \
+        --min-r2 ${params.min_r2} \
+        ${params.fast_mode ? "--fast-mode" : ""} \
+        --no-ansi \
+        ${vcf_file}
+    """
 }
 
 process MERGE_CHUNKS_SCORES {
@@ -80,16 +58,15 @@ process MERGE_CHUNKS_SCORES {
   publishDir params.output, mode: 'copy'
 
   input:
-    file(score_chunks) from score_chunks_ch.collect()
+    path(score_chunks)
 
   output:
-    file "*.txt" into merged_score_files
+    path "${params.prefix}scores.txt"
 
   """
-
-  pgs-calc merge-score ${score_chunks} \
-    --out ${params.project}.scores.txt
-
+  pgs-calc merge-score \
+    ${score_chunks} \
+    --out ${params.prefix}scores.txt
   """
 
 }
@@ -99,35 +76,15 @@ process MERGE_CHUNKS_INFOS {
   publishDir params.output, mode: 'copy'
 
   input:
-    file(report_chunks) from report_chunks_ch.collect()
+    path(report_chunks)
 
   output:
-    file "*.info" into merged_info_files
+    path "${params.prefix}scores.info"
 
   """
-
-  pgs-calc merge-info ${report_chunks} \
-    --out ${params.project}.info
-
-  """
-
-}
-
-process MERGE_CHUNKS_VARIANTS {
-
-  publishDir params.output, mode: 'copy'
-
-  input:
-    file(variants_chunks) from variants_chunks_ch.collect()
-
-  output:
-    file "*.variants" into merged_variants_files
-
-  """
-
-  pgs-calc merge-variants ${variants_chunks} \
-    --out ${params.project}.variants
-
+  pgs-calc merge-info \
+    ${report_chunks} \
+    --out ${params.prefix}scores.info
   """
 
 }
@@ -137,39 +94,79 @@ process CREATE_HTML_REPORT {
   publishDir params.output, mode: 'copy'
 
   input:
-    file(merged_score) from merged_score_files
-    file(merged_info) from merged_info_files
-    file(scores_meta) from scores_meta_file
+    path(merged_score)
+    path(merged_info)
 
 
   output:
-    file "*.html"
-    file "*.coverage.txt"
-
-  script:
-      def meta_param = scores_meta.name != 'NO_FILE' ? "--meta ${scores_meta}" : ''
+    path "*.html"
+    path "*.coverage.txt"
 
   """
+  pgs-calc report \
+    --data ${merged_score} \
+    --info ${merged_info} \
+    --out ${params.prefix}scores.html
 
   pgs-calc report \
     --data ${merged_score} \
     --info ${merged_info} \
-    ${meta_param} \
-    --out ${params.project}.scores.html
-
-  pgs-calc report \
-    --data ${merged_score} \
-    --info ${merged_info} \
-    ${meta_param} \
     --template txt \
-    --out ${params.project}.scores.coverage.txt
-
+    --out ${params.prefix}scores.coverage.txt
   """
 
 }
 
+def extract_chrom(file) {
+    def matcher = (file.name =~ /chr([0-9XYM]+)/)
+    if (!matcher) {
+        error "No chromosome found in filename: ${file.name}. Expected format: chr[0-9XYM]+"
+    }
+    return matcher[0][1]
+}
 
-workflow.onComplete {
-    println "Pipeline completed at: $workflow.complete"
-    println "Execution status: ${ workflow.success ? 'OK' : 'failed' }"
+
+workflow {
+
+    chrom_file = Channel.fromPath(params.chrom)
+    score_file = Channel.fromPath(params.score)
+
+    // Step 1: Create chuns and filter BED intervals
+    chunks = CREATE_CHUNKS(chrom_file, score_file)
+
+    // Step 2: Split chunks into tuples (chrom, start, end)
+    split_chunks = chunks
+        .splitText()
+        .filter { it && !it.startsWith("#") }
+        .map { line ->
+            def fields = line.split("\t")
+            tuple(fields[0].trim(), fields[1].trim(), fields[2].trim())
+        }
+
+    // Step 3: Build file channels and extract chromosomes
+    vcfs_ch = Channel
+        .fromPath(params.genotypes)
+        .map { f ->
+            def chrom = extract_chrom(f)
+            def tbi = file("${f}.tbi")
+            if (!tbi.exists()) {
+                error "No index file found for file ${f}."
+            }
+            tuple(chrom, f, tbi)
+        }
+
+    // Step 4: Join chunks with reference VCFs
+    join_ref = split_chunks
+        .combine(vcfs_ch, by: 0)
+
+    // Step 5: Calculate scores
+    CALC_SCORES(join_ref, score_file.collect())
+
+    // Step 6: Merge all files
+    merged_scores = MERGE_CHUNKS_SCORES(CALC_SCORES.out.scores.collect())
+    merged_infos = MERGE_CHUNKS_INFOS(CALC_SCORES.out.infos.collect())
+
+    // Step 7: Crate final report
+    CREATE_HTML_REPORT(merged_scores, merged_infos)
+
 }
