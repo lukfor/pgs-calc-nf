@@ -5,37 +5,22 @@
 
 ## Requirements
 
-- Nextflow:
+- Nextflow
+- Python 3
+- pgs-calc >= 1.6.2
+
+## Execution
+
+Run the pipeline using the local installation of pgs-calc:
 
 ```
-curl -s https://get.nextflow.io | bash
-```
+export PATH=$PATH:/Users/lukfor/Development/git/pgs-calc/target/pgs-calc-1.6.2/
 
-- Docker
-
-## Installation
-
-Build docker image before run the pipeline:
-
-```
-docker build -t lukfor/pgs-calc-nf . # don't ingore the dot here
-```
-
-
-Test the pipeline and the created docker image with test-data:
-
-```
 nextflow run main.nf \
-  --project test-project  \
-  --genotypes_imputed "tests/data/*.vcf.gz" \
-  --genotypes_imputed_format "vcf" \
-  --genotypes_imputed_have_index false \
-  --genotypes_build "hg19" \
-  --scores "tests/data/*.csv"
-  --output output
+  --genotypes "data/genotypes.*.vcf.gz" \
+  --score "data/PGS000004.txt.gz" \
+  --output "output"
 ```
-
-Normalized score files from PGSCatalog can be downloaded from [here](https://imputationserver.sph.umich.edu/resources/pgs-catalog/).
 
 
 ## Contact
